@@ -9,6 +9,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.storage import Store
 
 from .const import CONF_ENDPOINT_ID, CONF_NODE_ID, DOMAIN
 from .monitor import DoorbellMonitor
@@ -40,6 +41,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     try:
         monitor = DoorbellMonitor(
             hass,
+            event_store=Store(
+                hass,
+                1,
+                f"{DOMAIN}.{entry.entry_id}.event_numbers",
+            ),
             preferred_node_id=entry.options.get(CONF_NODE_ID, entry.data.get(CONF_NODE_ID)),
             preferred_endpoint_id=entry.options.get(
                 CONF_ENDPOINT_ID,

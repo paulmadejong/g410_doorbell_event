@@ -29,6 +29,7 @@ helpers = _ensure_module("homeassistant.helpers")
 helpers_config_validation = _ensure_module("homeassistant.helpers.config_validation")
 helpers_entity = _ensure_module("homeassistant.helpers.entity")
 helpers_entity_platform = _ensure_module("homeassistant.helpers.entity_platform")
+helpers_storage = _ensure_module("homeassistant.helpers.storage")
 ha_const = _ensure_module("homeassistant.const")
 chip = _ensure_module("chip")
 chip_clusters = _ensure_module("chip.clusters")
@@ -48,6 +49,7 @@ homeassistant.helpers = helpers
 helpers.config_validation = helpers_config_validation
 helpers.entity = helpers_entity
 helpers.entity_platform = helpers_entity_platform
+helpers.storage = helpers_storage
 homeassistant.const = ha_const
 chip.clusters = chip_clusters
 matter_server.common = matter_server_common
@@ -89,6 +91,20 @@ class DeviceInfo(dict):  # noqa: D101
     pass
 
 
+class Store:  # noqa: D101
+    def __init__(self, _hass, _version, _key):  # noqa: D107
+        self.data = None
+
+    async def async_load(self):  # noqa: D102
+        return self.data
+
+    async def async_save(self, data):  # noqa: D102
+        self.data = data
+
+    def async_delay_save(self, data_func, _delay):  # noqa: D102
+        self.data = data_func()
+
+
 class AddEntitiesCallback:  # noqa: D101
     pass
 
@@ -112,6 +128,7 @@ event.EventEntity = EventEntity
 event.DoorbellEventType = DoorbellEventType
 event.EventDeviceClass = EventDeviceClass
 helpers_entity.DeviceInfo = DeviceInfo
+helpers_storage.Store = Store
 helpers_entity_platform.AddEntitiesCallback = AddEntitiesCallback
 helpers_config_validation.config_entry_only_config_schema = lambda _domain: object()
 

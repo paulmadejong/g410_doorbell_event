@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections.abc import Callable
 from typing import Any
 
 from homeassistant.components.matter.helpers import get_matter
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.storage import Store
 from matter_server.common.models import EventType, MatterNodeEvent
 
 from .const import (
@@ -17,7 +17,6 @@ from .const import (
     ENTITY_RING,
     EVENT_DOORBELL,
     EVENT_RING,
-    INITIAL_OCCUPIED_SUPPRESSION_SECONDS,
     OCCUPANCY_SENSING_CLUSTER_ID,
 )
 from .discovery import (
@@ -41,10 +40,14 @@ class DoorbellMonitor:
     def __init__(
         self,
         hass: HomeAssistant,
+        event_store: Store[dict[str, int]],
         preferred_node_id: int | None = None,
         preferred_endpoint_id: int | None = None,
     ) -> None:
         self.hass = hass
+        self._event_store = event_store
+        self._event_numbers: dict[str, int] = {}
+        self._event_numbers_loaded = False
         self.matter_client = get_matter(hass).matter_client
         self.preferred_node_id = preferred_node_id
         self.preferred_endpoint_id = preferred_endpoint_id
@@ -57,6 +60,8 @@ class DoorbellMonitor:
         """Set up subscriptions and resolve the active endpoint."""
 
         try:
+            self._event_numbers = await self._event_store.async_load() or {}
+            self._event_numbers_loaded = True
             self._unsubscribers.append(
                 self.matter_client.subscribe_events(self._handle_node_event, EventType.NODE_EVENT)
             )
@@ -86,6 +91,55 @@ class DoorbellMonitor:
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("Failed to unsubscribe Matter listener")
         self._listeners.clear()
+        if self._event_numbers_loaded:
+            try:
+                await self._event_store.async_save(self._event_numbers)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Failed to persist Matter event numbers during shutdown")
+
+    def _event_number_key(self, node_id: int) -> str:
+        """Return a fabric-scoped identity for a Matter node."""
+
+        server_info = getattr(self.matter_client, "server_info", None)
+        fabric_id = getattr(server_info, "compressed_fabric_id", None)
+        if fabric_id is None:
+            return f"node:{node_id}"
+        return f"fabric:{fabric_id:016X}:node:{node_id}"
+
+    def _accept_event_number(self, data: MatterNodeEvent) -> bool:
+        """Remember a new node event number and reject replays or out-of-order events."""
+
+        event_number = getattr(data, "event_number", None)
+        if not isinstance(event_number, int) or isinstance(event_number, bool):
+            return True
+        if event_number < 0 or event_number >= 2**64:
+            _LOGGER.debug(
+                "Ignoring invalid Matter event number=%s for node=%s",
+                event_number,
+                data.node_id,
+            )
+            return False
+
+        key = self._event_number_key(data.node_id)
+        previous = self._event_numbers.get(key)
+        if previous is not None and event_number <= previous:
+            _LOGGER.debug(
+                "Ignoring duplicate or out-of-order Matter event for node=%s: "
+                "event_number=%s last_accepted=%s",
+                data.node_id,
+                event_number,
+                previous,
+            )
+            return False
+
+        self._event_numbers[key] = event_number
+        self._schedule_event_number_save()
+        return True
+
+    def _schedule_event_number_save(self) -> None:
+        """Schedule a non-blocking save of the latest Matter event numbers."""
+
+        self._event_store.async_delay_save(lambda: dict(self._event_numbers), 0)
 
     def async_add_ring_listener(self, listener: DoorbellListener) -> Callable[[], None]:
         """Register a callback for ring events."""
@@ -116,7 +170,6 @@ class DoorbellMonitor:
                     "No available Matter node with Occupancy Sensing support was found."
                 )
                 self.state.last_occupied = None
-                self.state.armed_at_monotonic = None
                 _LOGGER.warning("%s", self.state.detail)
                 return
 
@@ -128,7 +181,6 @@ class DoorbellMonitor:
                     "Occupancy Sensing endpoint."
                 )
                 self.state.last_occupied = None
-                self.state.armed_at_monotonic = None
                 _LOGGER.error(
                     "%s Candidates: %s",
                     self.state.detail,
@@ -144,7 +196,6 @@ class DoorbellMonitor:
                     "manual endpoint selection is required."
                 )
                 self.state.last_occupied = None
-                self.state.armed_at_monotonic = None
                 _LOGGER.error(
                     "%s Candidates: %s",
                     self.state.detail,
@@ -159,7 +210,6 @@ class DoorbellMonitor:
 
             if previous != candidate:
                 self.state.last_occupied = None
-                self.state.armed_at_monotonic = time.monotonic()
                 _LOGGER.info(
                     "Resolved Aqara G410 Matter endpoint after %s: %s",
                     reason,
@@ -175,7 +225,18 @@ class DoorbellMonitor:
     def _handle_topology_event(self, event: EventType, data: Any) -> None:
         """Rescan when the Matter topology changes."""
 
-        del event, data
+        if event == EventType.NODE_REMOVED:
+            node_id = data if isinstance(data, int) and not isinstance(data, bool) else None
+            if node_id is None:
+                node_id = getattr(data, "node_id", None)
+            if isinstance(node_id, int) and not isinstance(node_id, bool):
+                key = self._event_number_key(node_id)
+                if self._event_numbers.pop(key, None) is not None:
+                    _LOGGER.debug(
+                        "Cleared stored Matter event number for removed node=%s",
+                        node_id,
+                    )
+                    self._schedule_event_number_save()
         self.hass.async_create_task(self.async_rescan("topology update"))
 
     def _handle_node_event(self, event: EventType, data: MatterNodeEvent) -> None:
@@ -220,6 +281,9 @@ class DoorbellMonitor:
             )
             return
 
+        if not self._accept_event_number(data):
+            return
+
         payload = data.data or {}
         occupied = extract_occupied_flag(payload)
 
@@ -236,24 +300,6 @@ class DoorbellMonitor:
             return
 
         if self.state.last_occupied is None:
-            now_monotonic = time.monotonic()
-            armed_at = self.state.armed_at_monotonic
-            if (
-                armed_at is not None
-                and now_monotonic - armed_at < INITIAL_OCCUPIED_SUPPRESSION_SECONDS
-            ):
-                self.state.last_occupied = True
-                _LOGGER.debug(
-                    "Ignoring initial occupied=true event for node=%s endpoint=%s during "
-                    "the %.1fs startup suppression window (armed_at=%s now=%s)",
-                    data.node_id,
-                    data.endpoint_id,
-                    INITIAL_OCCUPIED_SUPPRESSION_SECONDS,
-                    armed_at,
-                    now_monotonic,
-                )
-                return
-
             self.state.last_occupied = True
         elif self.state.last_occupied is True:
             _LOGGER.debug(
